@@ -1,0 +1,5 @@
+Metric,Baseline,Current,Difference
+roc_auc,0.8371,0.8311,-0.0061
+precision,0.4968,0.4983,0.0015
+recall,0.8316,0.7989,-0.0326
+f1_score,0.622,0.6138,-0.0082

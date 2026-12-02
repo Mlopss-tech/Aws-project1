@@ -1,0 +1,570 @@
+# ---
+# # ==============================================================
+# # Airflow — tuned for a 3.766 GiB Docker Desktop / WSL2 VM
+# #
+# # Sizing model (current, after live measurement):
+# #   VM total                 ~3.77 GiB
+# #   Reserved for dockerd,
+# #   containerd, WSL overhead ~0.65 GiB
+# #   Available to containers  ~3.10-3.30 GiB
+# #
+# # mem_limit values below were rebalanced from observed docker stats:
+# # apiserver was oversized (121MB used / 768MB limit) while scheduler,
+# # dag-processor and triggerer were pinned at 96-98% of their limits
+# # AT REST, which made their `airflow jobs check` healthchecks fail —
+# # that command forks a full Airflow interpreter, and there was no
+# # memory headroom left for the fork. Budget was moved from apiserver
+# # to the other three, and scheduler/dag-processor/triggerer
+# # healthchecks were switched to fork-free checks.
+# #
+# # memswap_limit stays ABOVE mem_limit on every service so a
+# # transient spike pages to swap instead of being OOM-killed. This
+# # requires swap to be configured in %USERPROFILE%\.wslconfig
+# # (swap=8GB or similar) — without it these limits are tighter than
+# # they look.
+# # ==============================================================
+
+# x-airflow-common:
+#   &airflow-common
+
+#   # NOTE: .env currently pins this to 3.0.0 while the fallback here
+#   # is 3.3.1. Keep them aligned — healthcheck paths and default API
+#   # worker counts differ between those lines. Confirmed running
+#   # version via `docker exec ... airflow version`: 3.0.0.
+#   image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:3.3.1}
+
+#   env_file:
+#     - ${ENV_FILE_PATH:-.env}
+
+#   environment:
+#     &airflow-common-env
+#     AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+#     AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+
+#     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+
+#     AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg2://airflow:airflow@postgres/airflow
+#     AIRFLOW__CELERY__BROKER_URL: redis://:@redis:6379/0
+
+#     AIRFLOW__CORE__FERNET_KEY: ${FERNET_KEY}
+
+#     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+#     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+
+#     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: 'http://airflow-apiserver:8080/execution/'
+
+#     AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET:-airflow_jwt_secret}
+#     AIRFLOW__API_AUTH__JWT_ISSUER: ${AIRFLOW__API_AUTH__JWT_ISSUER:-airflow}
+
+#     AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+
+#     # ---------- size-related settings ----------
+
+#     AIRFLOW__API__WORKERS: '1'
+
+#     AIRFLOW__CORE__PARALLELISM: '4'
+#     AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: '2'
+#     AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: '1'
+
+#     AIRFLOW__DATABASE__SQL_ALCHEMY_POOL_SIZE: '3'
+#     AIRFLOW__DATABASE__SQL_ALCHEMY_MAX_OVERFLOW: '2'
+#     AIRFLOW__DATABASE__SQL_ALCHEMY_POOL_RECYCLE: '1800'
+
+#     AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: '1'
+#     AIRFLOW__DAG_PROCESSOR__MIN_FILE_PROCESS_INTERVAL: '60'
+
+#     AIRFLOW__SCHEDULER__SCHEDULER_IDLE_SLEEP_TIME: '5'
+
+#     AIRFLOW__CELERY__WORKER_PREFETCH_MULTIPLIER: '1'
+#     AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+#     AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+#     AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN}
+#     AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-eu-north-1}
+
+#     # ---------------------------------------------------
+
+#     # Keep EMPTY. If set, every container runs pip at startup — a
+#     # multi-hundred-MB spike per service, simultaneously.
+#     _PIP_ADDITIONAL_REQUIREMENTS: ${_PIP_ADDITIONAL_REQUIREMENTS:-}
+
+#     AIRFLOW_CONFIG: '/opt/airflow/config/airflow.cfg'
+
+#   volumes:
+#     - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
+#     - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
+#     - ${AIRFLOW_PROJ_DIR:-.}/config:/opt/airflow/config
+#     - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
+#     - ${AIRFLOW_PROJ_DIR:-.}/scripts:/opt/airflow/project/scripts
+#     - ${USERPROFILE}/.aws:/home/airflow/.aws:ro
+
+#   user: "${AIRFLOW_UID:-50000}:0"
+
+#   depends_on:
+#     &airflow-common-depends-on
+#     redis:
+#       condition: service_healthy
+#     postgres:
+#       condition: service_healthy
+
+
+# services:
+
+#   # ============================================================
+#   # POSTGRES
+#   # ============================================================
+
+#   postgres:
+#     image: postgres:16
+
+#     environment:
+#       POSTGRES_USER: airflow
+#       POSTGRES_PASSWORD: airflow
+#       POSTGRES_DB: airflow
+
+#     command:
+#       - postgres
+#       - -c
+#       - shared_buffers=128MB
+#       - -c
+#       - max_connections=50
+#       - -c
+#       - work_mem=4MB
+#       - -c
+#       - maintenance_work_mem=64MB
+#       - -c
+#       - effective_cache_size=512MB
+
+#     volumes:
+#       - postgres-db-volume:/var/lib/postgresql/data
+
+#     healthcheck:
+#       test: ["CMD", "pg_isready", "-U", "airflow"]
+#       interval: 15s
+#       timeout: 5s
+#       retries: 5
+#       start_period: 10s
+
+#     # Observed usage: 31MB. 320m gives ~10x headroom.
+#     mem_limit: 320m
+#     memswap_limit: 448m
+#     cpus: 0.75
+
+#     restart: always
+
+
+#   # ============================================================
+#   # REDIS
+#   # ============================================================
+
+#   redis:
+#     image: redis:7.2-bookworm
+
+#     expose:
+#       - "6379"
+
+#     command:
+#       - redis-server
+#       - --maxmemory
+#       - 96mb
+#       - --maxmemory-policy
+#       - noeviction
+#       - --save
+#       - ""
+#       - --appendonly
+#       - "no"
+
+#     healthcheck:
+#       test: ["CMD", "redis-cli", "ping"]
+#       interval: 15s
+#       timeout: 10s
+#       retries: 10
+#       start_period: 15s
+
+#     # Observed usage: 11MB. 128m gives ~10x headroom.
+#     mem_limit: 128m
+#     memswap_limit: 160m
+#     cpus: 0.25
+
+#     restart: always
+
+
+#   # ============================================================
+#   # AIRFLOW API SERVER
+#   # ============================================================
+
+#   airflow-apiserver:
+#     <<: *airflow-common
+
+#     command:
+#       - api-server
+#       - --workers
+#       - "1"
+
+#     ports:
+#       - "8080:8080"
+
+#     healthcheck:
+#       test:
+#         [
+#           "CMD",
+#           "curl",
+#           "--fail",
+#           "--max-time",
+#           "10",
+#           "http://localhost:8080/api/v2/version"
+#         ]
+
+#       interval: 60s
+#       timeout: 15s
+#       retries: 5
+#       start_period: 120s
+
+#     # Was 768m against observed usage of only 121MB — the healthiest
+#     # component by far. Shrunk to free budget for scheduler /
+#     # dag-processor / triggerer, which were the ones actually short.
+#     mem_limit: 400m
+#     memswap_limit: 560m
+#     cpus: 1.0
+
+#     restart: always
+
+#     depends_on:
+#       <<: *airflow-common-depends-on
+
+#       airflow-init:
+#         condition: service_completed_successfully
+
+
+#   # ============================================================
+#   # AIRFLOW SCHEDULER
+#   # ============================================================
+
+#   airflow-scheduler:
+#     <<: *airflow-common
+
+#     command:
+#       - scheduler
+
+#     # Changed from `airflow jobs check` (forks a full interpreter —
+#     # needs ~150-250MB headroom the old 640m limit didn't have) to
+#     # the built-in HTTP health endpoint exposed by
+#     # AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK above. No fork, so no
+#     # extra memory needed just to run the check.
+#     healthcheck:
+#       test:
+#         [
+#           "CMD",
+#           "curl",
+#           "--fail",
+#           "--max-time",
+#           "10",
+#           "http://localhost:8974/health"
+#         ]
+
+#       interval: 60s
+#       timeout: 15s
+#       retries: 5
+#       start_period: 120s
+
+#     # Observed baseline usage was already 618MB at the old 640m
+#     # limit (96.6%). Raised to give real headroom above resting use.
+#     mem_limit: 700m
+#     memswap_limit: 980m
+#     cpus: 1.0
+
+#     restart: always
+
+#     depends_on:
+#       <<: *airflow-common-depends-on
+
+#       airflow-init:
+#         condition: service_completed_successfully
+
+
+#   # ============================================================
+#   # DAG PROCESSOR
+#   # ============================================================
+
+#   airflow-dag-processor:
+#     <<: *airflow-common
+
+#     command:
+#       - dag-processor
+
+#     # No built-in HTTP health endpoint for this component in 3.0.0.
+#     # Switched from `airflow jobs check` (forks a full interpreter)
+#     # to a pgrep-based liveness check — confirms the process exists
+#     # without spawning anything. Weaker signal than the DB-backed
+#     # check (liveness, not "still making progress"), but it removes
+#     # the fork that was failing under memory pressure.
+#     healthcheck:
+#       test:
+#         [
+#           "CMD-SHELL",
+#           "pgrep -f 'dag-processor' || exit 1"
+#         ]
+
+#       interval: 60s
+#       timeout: 15s
+#       retries: 5
+#       start_period: 120s
+
+#     # Observed baseline usage was already 502MB at the old 512m
+#     # limit (98.2%). Raised for real headroom.
+#     mem_limit: 640m
+#     memswap_limit: 896m
+#     cpus: 0.75
+
+#     restart: always
+
+#     depends_on:
+#       <<: *airflow-common-depends-on
+
+#       airflow-init:
+#         condition: service_completed_successfully
+
+
+#   # ============================================================
+#   # CELERY WORKER
+#   # ============================================================
+
+#   airflow-worker:
+#     <<: *airflow-common
+
+#     command:
+#       - celery
+#       - worker
+#       - --concurrency
+#       - "1"
+
+#     environment:
+#       <<: *airflow-common-env
+
+#       DUMB_INIT_SETSID: "0"
+
+#     healthcheck:
+#       test:
+#         [
+#           "CMD-SHELL",
+#           "celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d \"celery@$${HOSTNAME}\" || celery --app airflow.executors.celery_executor.app inspect ping -d \"celery@$${HOSTNAME}\""
+#         ]
+
+#       interval: 60s
+#       timeout: 30s
+#       retries: 5
+#       start_period: 120s
+
+#     # Unchanged — not yet load-tested with real tasks. This is the
+#     # only component that runs your DAG code, so if tasks get killed
+#     # with exit code 137, raise this one first (borrow from
+#     # apiserver, which has the most slack at 400m/121MB actual).
+#     mem_limit: 768m
+#     memswap_limit: 1152m
+#     cpus: 1.5
+
+#     restart: always
+
+#     depends_on:
+#       <<: *airflow-common-depends-on
+
+#       airflow-apiserver:
+#         condition: service_healthy
+
+#       airflow-init:
+#         condition: service_completed_successfully
+
+
+#   # ============================================================
+#   # TRIGGERER
+#   # ============================================================
+
+#   airflow-triggerer:
+#     <<: *airflow-common
+
+#     command:
+#       - triggerer
+
+#     # Same fork problem, same pgrep fix as dag-processor.
+#     healthcheck:
+#       test:
+#         [
+#           "CMD-SHELL",
+#           "pgrep -f 'triggerer' || exit 1"
+#         ]
+
+#       interval: 60s
+#       timeout: 15s
+#       retries: 5
+#       start_period: 120s
+
+#     # Observed baseline usage was already 436.8MB at the old 448m
+#     # limit (97.5%). Raised for real headroom.
+#     mem_limit: 576m
+#     memswap_limit: 806m
+#     cpus: 0.5
+
+#     restart: always
+
+#     depends_on:
+#       <<: *airflow-common-depends-on
+
+#       airflow-init:
+#         condition: service_completed_successfully
+
+
+#   # ============================================================
+#   # AIRFLOW INITIALIZATION
+#   # ============================================================
+
+#   airflow-init:
+#     <<: *airflow-common
+
+#     entrypoint:
+#       - /bin/bash
+
+#     command:
+#       - -c
+#       - |
+#         if [[ -z "${AIRFLOW_UID}" ]]; then
+#           export AIRFLOW_UID=$$(id -u)
+#         fi
+
+#         echo "Checking Airflow resources..."
+
+#         one_meg=1048576
+
+#         mem_available=$$(($$(getconf _PHYS_PAGES) * $$(getconf PAGE_SIZE) / one_meg))
+#         cpus_available=$$(grep -cE 'cpu[0-9]+' /proc/stat)
+
+#         echo "Memory available: $${mem_available} MB"
+#         echo "CPUs available: $${cpus_available}"
+
+#         echo "Creating Airflow directories..."
+
+#         mkdir -p /opt/airflow/{logs,dags,plugins,config}
+
+#         echo "Airflow version:"
+#         /entrypoint airflow version
+
+#         echo "Running database migration..."
+
+#         chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow
+
+#         echo "Airflow initialization completed."
+
+#     environment:
+#       <<: *airflow-common-env
+
+#       _AIRFLOW_DB_MIGRATE: 'true'
+
+#       _AIRFLOW_WWW_USER_CREATE: 'true'
+
+#       _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+
+#       _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+
+#       _PIP_ADDITIONAL_REQUIREMENTS: ''
+
+#     # Runs alone before the rest of the stack starts, so it can have
+#     # a larger ceiling than the long-running services. DB migrations
+#     # are the memory peak of a cold start.
+#     mem_limit: 1g
+#     memswap_limit: 1536m
+#     cpus: 2.0
+
+#     user: "0:0"
+
+#     depends_on:
+#       <<: *airflow-common-depends-on
+
+
+#   # ============================================================
+#   # AIRFLOW CLI
+#   # ============================================================
+
+#   airflow-cli:
+#     <<: *airflow-common
+
+#     profiles:
+#       - debug
+
+#     environment:
+#       <<: *airflow-common-env
+
+#       CONNECTION_CHECK_MAX_COUNT: "0"
+
+#     command:
+#       - bash
+#       - -c
+#       - airflow
+
+#     # Behind the `debug` profile — only runs when explicitly invoked,
+#     # but then runs alongside the full stack, so it still needs a
+#     # ceiling.
+#     mem_limit: 512m
+#     memswap_limit: 768m
+#     cpus: 0.5
+
+#     depends_on:
+#       <<: *airflow-common-depends-on
+
+
+# # ==============================================================
+# # VOLUMES
+# # ==============================================================
+
+# volumes:
+#   postgres-db-volume:
+
+# version: '3'
+# services:
+#   airflow:
+#     image: my-airflow:latest
+#     volumes:
+#       - ./airflow:/opt/airflow
+#     ports:
+#       - "8080:8080"
+#     command: airflow standalone
+
+
+
+
+# services:
+#   airflow:
+#     build: .
+#     image: my-airflow:latest
+#     ports:
+#       - "8081:8080"
+#     environment:
+#       - AIRFLOW__CORE__LOAD_EXAMPLES=False
+#     volumes:
+#       - ./dags:/opt/airflow/dags
+#       - airflow-data:/opt/airflow
+#     command: standalone
+
+# volumes:
+#   airflow-data:
+
+
+services:
+  airflow:
+    build: .
+    image: my-airflow:latest
+
+    ports:
+      - "8081:8080"
+
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__WEB_SERVER_MASTER_TIMEOUT: "300"
+      AIRFLOW__WEBSERVER__WEB_SERVER_WORKER_TIMEOUT: "300"
+
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - airflow-data:/opt/airflow
+
+    command: standalone
+
+volumes:
+  airflow-data:
