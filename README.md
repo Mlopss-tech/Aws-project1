@@ -1,4 +1,4 @@
-## Telco Churn – End-to-End ML Project
+<!-- ## Telco Churn – End-to-End ML Project
 ### Purpose
 
 Build and ship a full machine-learning solution for predicting customer churn in a telecom setting—from data prep and modeling to an API + web UI deployed on AWS.
@@ -61,3 +61,7 @@ Local testing vs. prod paths
 
 - Cause: MLflow artifact URIs differ locally vs. in container.
 - Fixes: For local dev, load via direct ./mlruns/.../artifacts/model; in prod, container loads the packaged model path used at build time.
+ -->
+
+ I added preprocessing, train, evaluate and pipeline.py code .
+ pipeline.py is orchestrator code - model_registry part is pending.

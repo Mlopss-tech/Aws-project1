@@ -1,45 +1,13 @@
-# FROM python:3.11-slim
+FROM python:3.11-slim
 
-# WORKDIR /app
+WORKDIR /app
 
-# COPY requirements.txt .
+COPY inference/requirements.txt .
 
-# RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-# COPY src ./src
-# COPY deployment ./deployment
-# COPY selected_model.json .
+COPY inference/app.py .
 
-# EXPOSE 8000
+EXPOSE 8080
 
-# CMD ["uvicorn", "src.app.app:app", "--host", "0.0.0.0", "--port", "8000"]
-
-
-# # FROM apache/airflow:2.8.4
-# # USER root
-# # RUN apt-get update && \
-# #     apt-get install -y git && \
-# #     apt-get clean
-# # USER airflow
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-FROM apache/airflow:2.8.4
-
-USER root
-RUN apt-get update && \
-    apt-get install -y git && \
-    apt-get clean
-
-USER airflow
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]
