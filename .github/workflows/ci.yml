@@ -1,50 +1,43 @@
-name: CI
+
+name: Telco MLOps Pipeline
 
 on:
   push:
     branches:
-      - main
+      - supriya-dev
 
-  pull_request:
-    branches:
-      - main
+permissions:
+  id-token: write
+  contents: read
 
 jobs:
-
-  test:
-
+  mlops-pipeline:
     runs-on: ubuntu-latest
 
     steps:
-
-      # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Setup Python
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
-      # 3. Install dependencies
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # # 4. Linting
-      # - name: Run linting
-      #   run: |
-      #     flake8 src scripts
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::272694330758:role/GitHubActions-MLOps-Role
+          aws-region: eu-north-1
 
-      # # 5. Unit tests
-      # - name: Run pytest
-      #   run: |
-      #     pytest -v tests
-
-      # 6. Verify FastAPI application
-      - name: Verify FastAPI application
+      - name: Verify AWS identity
         run: |
-          python -c "from src.app.app import app; print('FastAPI application loaded successfully')"
+          aws sts get-caller-identity
+
+      - name: Run Telco MLOps pipeline
+        run: |
+          python pipeline.py
