@@ -10,7 +10,8 @@ from pathlib import Path
 # ============================================================
 # CONFIGURATION
 # ============================================================
- PROJECT_ROOT = Path(__file__).resolve().parent
+ 
+PROJECT_ROOT = Path(__file__).resolve().parent
  
 BUCKET = "telco-mlops-yourname-2026"
  
