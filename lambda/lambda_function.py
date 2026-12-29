@@ -1,304 +1,591 @@
-
+ankit@CLgiant:~/Supriya_project/Aws-project1/lambda$ cat lambda_function.py
+ 
 import os
 import json
-import uuid
 import tarfile
 import tempfile
 import logging
 from pathlib import Path
-from urllib.parse import urlparse
-
+ 
 import boto3
-import pandas as pd
 import joblib
+import numpy as np
+import pandas as pd
 import xgboost as xgb
-
+ 
+ 
+£ ============================================================
+£ 1. CONFIGURATION
+£ ============================================================
+ 
+REGION = "eu-north-1"
+ 
+EXPECTED_MODEL_PACKAGE_ARN = (
+    "arn:aws:sagemaker:eu-north-1:272694330758:"
+    "model-package/telco-customer-churn-models/2"
+)
+ 
+EXPECTED_MODEL_PACKAGE_VERSION = 2
+ 
+INPUT_BUCKET = "telco-mlops-yourname-2026"
+INPUT_KEY = "batch-input/telco_batch_input.csv"
+ 
+OUTPUT_BUCKET = "telco-mlops-yourname-2026"
+OUTPUT_PREFIX = "batch-predictions"
+ 
+ID_COLUMN = "customerID"
+ 
+NUMERICAL_COLUMNS = [
+    "SeniorCitizen",
+    "tenure",
+    "MonthlyCharges",
+    "TotalCharges"
+]
+ 
+CATEGORICAL_COLUMNS = [
+    "gender",
+    "Partner",
+    "Dependents",
+    "PhoneService",
+    "MultipleLines",
+    "InternetService",
+    "OnlineSecurity",
+    "OnlineBackup",
+    "DeviceProtection",
+    "TechSupport",
+    "StreamingTV",
+    "StreamingMovies",
+    "Contract",
+    "PaperlessBilling",
+    "PaymentMethod"
+]
+ 
+FEATURE_COLUMNS = NUMERICAL_COLUMNS + CATEGORICAL_COLUMNS
+ 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
-
-s3 = boto3.client("s3")
-sagemaker = boto3.client("sagemaker", region_name="eu-north-1")
-
-BUCKET_NAME = os.environ.get(
-    "BUCKET_NAME",
-    "telco-mlops-yourname-2026"
-)
-
-INPUT_KEY = os.environ.get(
-    "INPUT_KEY",
-    "batch-input/telco_batch_input.csv"
-)
-
-OUTPUT_PREFIX = os.environ.get(
-    "OUTPUT_PREFIX",
-    "batch-output"
-)
-
-MODEL_GROUP = "telco-customer-churn-models"
-
-
-def parse_s3_uri(uri):
-    parsed = urlparse(uri)
-
-    if parsed.scheme != "s3" or not parsed.netloc:
-        raise ValueError(f"Invalid S3 URI: {uri}")
-
-    return parsed.netloc, parsed.path.lstrip("/")
-
-
-def download_model(model_package_arn, work_dir):
-    """
-    Get the approved model package's S3 artifact
-    and extract its model files.
-    """
-
-    response = sagemaker.describe_model_package(
-        ModelPackageArn=model_package_arn
-    )
-
-    approval_status = response.get("ModelApprovalStatus")
-
+ 
+s3 = boto3.client("s3", region_name=REGION)
+sagemaker = boto3.client("sagemaker", region_name=REGION)
+ 
+ 
+£ ============================================================
+£ 2. VALIDATE EVENT
+£ ============================================================
+ 
+def validate_event(event):
+ 
+    detail = event.get("detail", {})
+ 
+    package_arn = detail.get("ModelPackageArn")
+    approval_status = detail.get("ModelApprovalStatus")
+ 
+    if package_arn != EXPECTED_MODEL_PACKAGE_ARN:
+        raise ValueError(
+            f"Unexpected model package ARN: {package_arn}"
+        )
+ 
     if approval_status != "Approved":
         raise ValueError(
             f"Model is not approved: {approval_status}"
         )
-
-    containers = (
-        response.get("InferenceSpecification", {})
-        .get("Containers", [])
+ 
+    return package_arn
+ 
+ 
+£ ============================================================
+£ 3. GET MODEL REGISTRY DETAILS
+£ ============================================================
+ 
+def get_model_metadata(package_arn):
+ 
+    response = sagemaker.describe_model_package(
+        ModelPackageName=package_arn
     )
-
-    if not containers:
+ 
+    if response.get("ModelPackageStatus") != "Completed":
+        raise ValueError("Model package is not Completed.")
+ 
+    if response.get("ModelApprovalStatus") != "Approved":
+        raise ValueError("Model package is not Approved.")
+ 
+    if response.get("ModelPackageVersion") != EXPECTED_MODEL_PACKAGE_VERSION:
+        raise ValueError("Unexpected model package version.")
+ 
+    custom_metadata = response.get(
+        "CustomerMetadataProperties", {}
+    )
+ 
+    model_artifact_uri = custom_metadata.get(
+        "ModelArtifactS3Uri"
+    )
+ 
+    run_id = custom_metadata.get("RunId")
+ 
+    if not model_artifact_uri:
         raise ValueError(
-            "No inference containers found in model package."
+            "ModelArtifactS3Uri missing from model metadata."
         )
-
-    model_data_url = containers[0].get("ModelDataUrl")
-
-    if not model_data_url:
-        raise ValueError(
-            "ModelDataUrl is missing from model package."
-        )
-
-    bucket, key = parse_s3_uri(model_data_url)
-
+ 
+    if not run_id:
+        raise ValueError("RunId missing from model metadata.")
+ 
+    return {
+        "model_artifact_uri": model_artifact_uri,
+        "run_id": run_id
+    }
+ 
+ 
+£ ============================================================
+£ 4. PARSE S3 URI
+£ ============================================================
+ 
+def parse_s3_uri(uri):
+ 
+    if not uri.startswith("s3://"):
+        raise ValueError(f"Invalid S3 URI: {uri}")
+ 
+    bucket_and_key = uri.replace("s3://", "", 1)
+ 
+    bucket, key = bucket_and_key.split("/", 1)
+ 
+    return bucket, key
+ 
+ 
+£ ============================================================
+£ 5. DOWNLOAD MODEL ARCHIVE
+£ ============================================================
+ 
+def download_model_archive(model_artifact_uri, work_dir):
+ 
+    bucket, key = parse_s3_uri(model_artifact_uri)
+ 
     archive_path = os.path.join(
         work_dir,
         "model.tar.gz"
     )
-
-    logger.info("Downloading approved model artifact: %s", model_data_url)
-
-    s3.download_file(bucket, key, archive_path)
-
-    model_dir = os.path.join(work_dir, "model")
-    os.makedirs(model_dir, exist_ok=True)
-
-    with tarfile.open(archive_path, "r:gz") as archive:
-        archive.extractall(
-            path=model_dir,
+ 
+    logger.info("Downloading model artifact from %s", model_artifact_uri)
+ 
+    s3.download_file(
+        bucket,
+        key,
+        archive_path
+    )
+ 
+    return archive_path
+ 
+ 
+£ ============================================================
+£ 6. EXTRACT MODEL ARTIFACTS
+£ ============================================================
+ 
+def extract_model_artifacts(archive_path, work_dir):
+ 
+    extract_dir = os.path.join(
+        work_dir,
+        "model"
+    )
+ 
+    os.makedirs(extract_dir, exist_ok=True)
+ 
+    with tarfile.open(archive_path, "r:gz") as tar:
+ 
+        £ Validate paths before extraction.
+        root = Path(extract_dir).resolve()
+ 
+        for member in tar.getmembers():
+ 
+            destination = (root / member.name).resolve()
+ 
+            if destination != root and root not in destination.parents:
+                raise ValueError(
+                    "Unsafe path found in model archive."
+                )
+ 
+        tar.extractall(
+            path=extract_dir,
             filter="data"
         )
-
-    return model_dir, response
-
-
-def run_batch_inference(model_dir, input_df):
-    """
-    Load the saved preprocessing object and XGBoost model.
-    Return churn probabilities without applying a threshold.
-    """
-
-    model_path = os.path.join(model_dir, "model.json")
+ 
+    required_files = [
+        "model.json",
+        "training_metadata.json",
+        "preprocessor.joblib",
+        "feature_columns.json"
+    ]
+ 
+    for filename in required_files:
+ 
+        file_path = os.path.join(
+            extract_dir,
+            filename
+        )
+ 
+        if not os.path.isfile(file_path):
+            raise FileNotFoundError(
+                f"Missing model artifact: {filename}"
+            )
+ 
+    return extract_dir
+ 
+ 
+£ ============================================================
+£ 7. LOAD MODEL AND PREPROCESSOR
+£ ============================================================
+ 
+def load_model_artifacts(model_dir):
+ 
+    model_path = os.path.join(
+        model_dir,
+        "model.json"
+    )
+ 
     preprocessor_path = os.path.join(
         model_dir,
         "preprocessor.joblib"
     )
-
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(model_path)
-
-    if not os.path.exists(preprocessor_path):
-        raise FileNotFoundError(preprocessor_path)
-
-    # Preserve customer ID for the output, if provided.
-    customer_ids = (
-        input_df["customerID"].copy()
-        if "customerID" in input_df.columns
-        else pd.Series(
-            range(1, len(input_df) + 1),
-            name="customerID"
-        )
+ 
+    metadata_path = os.path.join(
+        model_dir,
+        "training_metadata.json"
     )
-
-    # Remove ID and target columns from model input.
-    features = input_df.drop(
-        columns=["customerID", "Churn"],
-        errors="ignore"
-    ).copy()
-
-    # Use the original training feature order when available.
-    preprocessor = joblib.load(preprocessor_path)
-
-    expected_columns = getattr(
-        preprocessor,
-        "feature_names_in_",
-        None
+ 
+    feature_path = os.path.join(
+        model_dir,
+        "feature_columns.json"
     )
-
-    if expected_columns is not None:
-        expected_columns = list(expected_columns)
-
-        missing = [
-            col for col in expected_columns
-            if col not in features.columns
-        ]
-
-        if missing:
-            raise ValueError(
-                f"Input CSV is missing required columns: {missing}"
-            )
-
-        features = features[expected_columns]
-
-    logger.info("Preprocessing %s input rows", len(features))
-
-    transformed = preprocessor.transform(features)
-
-    # Load XGBoost model.
-    booster = xgb.Booster()
-    booster.load_model(model_path)
-
-    matrix = xgb.DMatrix(transformed)
-
-    probabilities = booster.predict(matrix)
-
-    if len(probabilities) != len(input_df):
+ 
+    £ Load XGBoost model.
+    model = xgb.XGBClassifier()
+ 
+    model.load_model(model_path)
+ 
+    £ Load fitted preprocessing pipeline.
+    preprocessor = joblib.load(
+        preprocessor_path
+    )
+ 
+    with open(metadata_path, "r") as file:
+        metadata = json.load(file)
+ 
+    with open(feature_path, "r") as file:
+        feature_columns = json.load(file)
+ 
+    threshold = metadata.get(
+        "prediction_threshold"
+    )
+ 
+    if not isinstance(threshold, (int, float)):
+        raise ValueError("Invalid prediction threshold.")
+ 
+    if not 0 <= threshold <= 1:
+        raise ValueError("Prediction threshold must be between 0 and 1.")
+ 
+    if not feature_columns:
+        raise ValueError("Feature columns are missing.")
+ 
+    if metadata.get("algorithm") != "XGBoost":
+        raise ValueError("Unexpected model algorithm.")
+ 
+    if metadata.get("xgboost_version") != xgb.__version__:
         raise ValueError(
-            "Prediction count does not match input row count."
+            "XGBoost version mismatch. "
+            f"Model requires {metadata.get('xgboost_version')}, "
+            f"Lambda has {xgb.__version__}."
         )
-
+ 
+    logger.info("Model loaded successfully.")
+    logger.info("Run ID: %s", metadata.get("run_id"))
+    logger.info("Prediction threshold: %s", threshold)
+ 
+    return model, preprocessor, feature_columns, float(threshold)
+ 
+ 
+£ ============================================================
+£ 8. DOWNLOAD BATCH INPUT
+£ ============================================================
+ 
+def download_batch_input(work_dir):
+ 
+    local_path = os.path.join(
+        work_dir,
+        "batch_input.csv"
+    )
+ 
+    logger.info(
+        "Downloading batch input from s3://%s/%s",
+        INPUT_BUCKET,
+        INPUT_KEY
+    )
+ 
+    s3.download_file(
+        INPUT_BUCKET,
+        INPUT_KEY,
+        local_path
+    )
+ 
+    return local_path
+ 
+ 
+£ ============================================================
+£ 9. CLEAN AND VALIDATE INPUT DATA
+£ ============================================================
+ 
+def clean_input_data(df):
+ 
+    df.columns = df.columns.str.strip()
+ 
+    if df.columns.duplicated().any():
+        raise ValueError("Duplicate input column names found.")
+ 
+    £ Remove target if it was accidentally included.
+    if "Churn" in df.columns:
+        df = df.drop(columns=["Churn"])
+ 
+    required_columns = (
+        [ID_COLUMN] + FEATURE_COLUMNS
+    )
+ 
+    missing_columns = (
+        set(required_columns) - set(df.columns)
+    )
+ 
+    if missing_columns:
+        raise ValueError(
+            f"Missing input columns: {sorted(missing_columns)}"
+        )
+ 
+    £ Ignore any additional non-feature columns.
+    df = df[required_columns].copy()
+ 
+    £ Validate customer IDs.
+    df[ID_COLUMN] = (
+        df[ID_COLUMN]
+        .astype("string")
+        .str.strip()
+    )
+ 
+    if df[ID_COLUMN].isna().any() or (df[ID_COLUMN] == "").any():
+        raise ValueError("Missing customer IDs found.")
+ 
+    if df[ID_COLUMN].duplicated().any():
+        raise ValueError("Duplicate customer IDs found.")
+ 
+    £ Clean numeric columns.
+    for column in NUMERICAL_COLUMNS:
+ 
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce"
+        )
+ 
+        df[column] = df[column].replace(
+            [np.inf, -np.inf],
+            np.nan
+        )
+ 
+    £ Clean categorical columns.
+    for column in CATEGORICAL_COLUMNS:
+ 
+        df[column] = df[column].apply(
+            lambda value: value.strip()
+            if isinstance(value, str)
+            else value
+        )
+ 
+        df[column] = df[column].replace(
+            "",
+            np.nan
+        )
+ 
+    return df
+ 
+ 
+£ ============================================================
+£ 10. GENERATE BATCH PREDICTIONS
+£ ============================================================
+ 
+def run_batch_inference(
+    input_path,
+    model,
+    preprocessor,
+    feature_columns,
+    threshold
+):
+ 
+    logger.info("Reading batch input CSV.")
+ 
+    df = pd.read_csv(input_path)
+ 
+    df = clean_input_data(df)
+ 
+    customer_ids = df[ID_COLUMN].copy()
+ 
+    X = df[FEATURE_COLUMNS].copy()
+ 
+    logger.info("Applying fitted preprocessing pipeline.")
+ 
+    X_transformed = preprocessor.transform(X)
+ 
+    X_transformed = pd.DataFrame(
+        X_transformed,
+        columns=feature_columns
+    )
+ 
+    if X_transformed.shape[1] != len(feature_columns):
+        raise ValueError("Transformed feature count mismatch.")
+ 
+    if X_transformed.isnull().any().any():
+        raise ValueError("Missing values remain after preprocessing.")
+ 
+    logger.info("Generating churn probabilities.")
+ 
+    probabilities = model.predict_proba(
+        X_transformed
+    )[:, 1]
+ 
+    predictions = (
+        probabilities >= threshold
+    ).astype(int)
+ 
     results = pd.DataFrame({
-        "customerID": customer_ids,
-        "churn_probability": probabilities
+        "customerID": customer_ids.to_numpy(),
+        "churn_probability": probabilities,
+        "predicted_churn": predictions,
+        "predicted_churn_label": [
+            "Yes" if value == 1 else "No"
+            for value in predictions
+        ]
     })
-
+ 
+    logger.info(
+        "Batch inference completed for %s customers.",
+        len(results)
+    )
+ 
     return results
-
-
+ 
+ 
+£ ============================================================
+£ 11. UPLOAD PREDICTIONS TO S3
+£ ============================================================
+ 
+def upload_predictions(results, run_id):
+ 
+    event_id = os.environ.get(
+        "AWS_REQUEST_ID",
+        "batch"
+    )
+ 
+    output_key = (
+        f"{OUTPUT_PREFIX}/{run_id}/"
+        f"{event_id}/predictions.csv"
+    )
+ 
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".csv",
+        delete=False
+    ) as file:
+ 
+        output_path = file.name
+ 
+    try:
+ 
+        results.to_csv(
+            output_path,
+            index=False
+        )
+ 
+        s3.upload_file(
+            output_path,
+            OUTPUT_BUCKET,
+            output_key
+        )
+ 
+    finally:
+ 
+        if os.path.exists(output_path):
+            os.remove(output_path)
+ 
+    output_uri = (
+        f"s3://{OUTPUT_BUCKET}/{output_key}"
+    )
+ 
+    logger.info("Predictions uploaded to %s", output_uri)
+ 
+    return output_uri
+ 
+ 
+£ ============================================================
+£ 12. LAMBDA HANDLER
+£ ============================================================
+ 
 def lambda_handler(event, context):
-
+ 
     logger.info(
         "Received EventBridge event: %s",
         json.dumps(event)
     )
-
-    detail = event.get("detail", {})
-
-    # Ignore events that are not approval events.
-    if detail.get("ModelApprovalStatus") != "Approved":
-        logger.info("Event is not an Approved model event. Skipping.")
-        return {
-            "status": "skipped",
-            "reason": "ModelApprovalStatus is not Approved"
-        }
-
-    model_package_arn = detail.get("ModelPackageArn")
-
-    if not model_package_arn:
-        raise ValueError(
-            "ModelPackageArn missing from EventBridge event."
-        )
-
-    # Verify model belongs to our intended package group.
-    if MODEL_GROUP not in model_package_arn:
-        raise ValueError(
-            "Model package does not belong to the expected group."
-        )
-
-    request_id = (
-        getattr(context, "aws_request_id", None)
-        or str(uuid.uuid4())
+ 
+    package_arn = validate_event(event)
+ 
+    model_metadata = get_model_metadata(
+        package_arn
     )
-
-    with tempfile.TemporaryDirectory(
-        dir="/tmp"
-    ) as work_dir:
-
-        # 1. Download the approved model artifact.
-        model_dir, package_details = download_model(
-            model_package_arn,
+ 
+    run_id = model_metadata["run_id"]
+ 
+    with tempfile.TemporaryDirectory() as work_dir:
+ 
+        £ Download and extract registered model.
+        archive_path = download_model_archive(
+            model_metadata["model_artifact_uri"],
             work_dir
         )
-
-        # 2. Download input CSV from S3.
-        input_path = os.path.join(
-            work_dir,
-            "input.csv"
+ 
+        model_dir = extract_model_artifacts(
+            archive_path,
+            work_dir
         )
-
-        logger.info(
-            "Downloading input CSV from s3://%s/%s",
-            BUCKET_NAME,
-            INPUT_KEY
+ 
+        £ Load model and fitted preprocessor.
+        (
+            model,
+            preprocessor,
+            feature_columns,
+            threshold
+        ) = load_model_artifacts(model_dir)
+ 
+        £ Download batch input.
+        input_path = download_batch_input(
+            work_dir
         )
-
-        s3.download_file(
-            BUCKET_NAME,
-            INPUT_KEY,
-            input_path
+ 
+        £ Generate predictions.
+        results = run_batch_inference(
+            input_path,
+            model,
+            preprocessor,
+            feature_columns,
+            threshold
         )
-
-        input_df = pd.read_csv(input_path)
-
-        if input_df.empty:
-            raise ValueError("Input CSV contains no rows.")
-
-        # 3. Perform batch inference.
-        predictions = run_batch_inference(
-            model_dir,
-            input_df
+ 
+        £ Upload predictions.
+        output_uri = upload_predictions(
+            results,
+            run_id
         )
-
-        # 4. Save prediction results.
-        output_path = os.path.join(
-            work_dir,
-            "predictions.csv"
-        )
-
-        predictions.to_csv(
-            output_path,
-            index=False
-        )
-
-        package_version = package_details.get(
-            "ModelPackageVersion",
-            "unknown"
-        )
-
-        output_key = (
-            f"{OUTPUT_PREFIX}/"
-            f"model-version-{package_version}/"
-            f"predictions-{request_id}.csv"
-        )
-
-        s3.upload_file(
-            output_path,
-            BUCKET_NAME,
-            output_key
-        )
-
-    logger.info(
-        "Batch inference completed. Output: s3://%s/%s",
-        BUCKET_NAME,
-        output_key
-    )
-
+ 
     return {
-        "status": "success",
-        "model_package_arn": model_package_arn,
-        "input_rows": len(input_df),
-        "predictions": len(predictions),
-        "output_location": f"s3://{BUCKET_NAME}/{output_key}"
+        "statusCode": 200,
+        "body": json.dumps({
+            "message": "Batch inference completed successfully.",
+            "run_id": run_id,
+            "model_package_arn": package_arn,
+            "total_records": len(results),
+            "prediction_threshold": threshold,
+            "output_uri": output_uri
+        })
     }
-

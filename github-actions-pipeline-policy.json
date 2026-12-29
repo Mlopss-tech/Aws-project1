@@ -1,0 +1,42 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadPipelineData",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::telco-mlops-yourname-2026/raw/*",
+        "arn:aws:s3:::telco-mlops-yourname-2026/processed/*",
+        "arn:aws:s3:::telco-mlops-yourname-2026/models/*",
+        "arn:aws:s3:::telco-mlops-yourname-2026/evaluation/*",
+        "arn:aws:s3:::telco-mlops-yourname-2026/model-registry-artifacts/*"
+      ]
+    },
+    {
+      "Sid": "WritePipelineArtifacts",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::telco-mlops-yourname-2026/processed/*",
+        "arn:aws:s3:::telco-mlops-yourname-2026/models/*",
+        "arn:aws:s3:::telco-mlops-yourname-2026/evaluation/*",
+        "arn:aws:s3:::telco-mlops-yourname-2026/model-registry-artifacts/*"
+      ]
+    },
+    {
+      "Sid": "SageMakerModelRegistry",
+      "Effect": "Allow",
+      "Action": [
+        "sagemaker:DescribeModelPackageGroup",
+        "sagemaker:CreateModelPackageGroup",
+        "sagemaker:CreateModelPackage"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
